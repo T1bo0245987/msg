@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title Lecteur de fichiers .msg</title>
+<title>Lecteur de fichiers .msg</title>
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
@@ -455,11 +455,14 @@ function renderMessage(m, container, depth) {
     for (const a of m.attachments) {
       const li = document.createElement('li');
       if (a.data) {
-        const url = URL.createObjectURL(new Blob([a.data], { type: a.mime }));
-        const link = el('a', null, a.filename);
-        link.href = url;
-        link.download = a.filename;
-        li.appendChild(link);
+        if (typeof URL !== 'undefined' && URL.createObjectURL) {
+          const link = el('a', null, a.filename);
+          link.href = URL.createObjectURL(new Blob([a.data], { type: a.mime }));
+          link.download = a.filename;
+          li.appendChild(link);
+        } else {
+          li.appendChild(el('span', null, a.filename));
+        }
         li.appendChild(el('span', 'size', (a.data.length / 1024).toFixed(1) + ' Ko — ' + a.mime));
       } else {
         li.appendChild(el('span', null, a.filename + ' (données indisponibles)'));
