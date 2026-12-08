@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title Lecteur de fichiers .msg</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f4f5f7; color: #1c1e21; }
+  .dark body, body.dark { background: #18191a; color: #e4e6eb; }
+  header { background: #2b3a55; color: #fff; padding: 12px 20px; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  main { max-width: 900px; margin: 20px auto; padding: 0 16px 40px; }
+  #drop { border: 2px dashed #8a94a6; border-radius: 12px; padding: 48px 20px; text-align: center; background: #fff; cursor: pointer; transition: border-color .15s, background .15s; }
+  body.dark #drop { background: #242526; }
+  #drop.over { border-color: #2b6cb0; background: #e8f0fe; }
+  body.dark #drop.over { background: #1e3a5f; }
+  #drop p { margin: 6px 0; }
+  #drop .hint { color: #6b7280; font-size: 13px; }
+  #file { display: none; }
+  #error { display: none; margin-top: 16px; padding: 12px 16px; border-radius: 8px; background: #fdecea; color: #b71c1c; border: 1px solid #f5c6c0; white-space: pre-wrap; }
+  body.dark #error { background: #4a1f1f; color: #ffb4b4; border-color: #7a3030; }
+  #msg { display: none; margin-top: 20px; }
+  .card { background: #fff; border: 1px solid #e0e3e8; border-radius: 12px; padding: 16px 20px; margin-bottom: 16px; }
+  body.dark .card { background: #242526; border-color: #3a3b3c; }
+  h2.subject { font-size: 20px; margin: 0 0 12px; }
+  table.fields { border-collapse: collapse; width: 100%; font-size: 14px; }
+  table.fields th { text-align: left; vertical-align: top; padding: 4px 12px 4px 0; color: #6b7280; font-weight: 600; white-space: nowrap; width: 90px; }
+  body.dark table.fields th { color: #9ca3af; }
+  table.fields td { padding: 4px 0; word-break: break-word; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tabs button { border: 1px solid #cbd2dc; background: #fff; color: #1c1e21; border-radius: 8px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+  body.dark .tabs button { background: #242526; color: #e4e6eb; border-color: #3a3b3c; }
+  .tabs button.active { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  iframe.body { width: 100%; min-height: 320px; border: 1px solid #e0e3e8; border-radius: 8px; background: #fff; }
+  body.dark iframe.body { border-color: #3a3b3c; }
+  pre.body { white-space: pre-wrap; word-break: break-word; font-size: 14px; margin: 0; font-family: ui-monospace, monospace; }
+  ul.att { list-style: none; padding: 0; margin: 0; }
+  ul.att li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #eceef1; font-size: 14px; }
+  body.dark ul.att li { border-color: #3a3b3c; }
+  ul.att li:last-child { border-bottom: none; }
+  ul.att a { color: #2b6cb0; text-decoration: none; }
+  ul.att a:hover { text-decoration: underline; }
+  .size { color: #6b7280; font-size: 12px; }
+  details.named { font-size: 13px; }
+  details.named summary { cursor: pointer; color: #6b7280; }
+  details.named table { border-collapse: collapse; margin-top: 8px; }
+  details.named td, details.named th { border: 1px solid #e0e3e8; padding: 4px 8px; text-align: left; }
+  body.dark details.named td, body.dark details.named th { border-color: #3a3b3c; }
+  .nested { margin-top: 8px; padding-left: 16px; border-left: 3px solid #cbd2dc; }
+</style>
+</head>
+<body>
+<header><h1>📧 Lecteur de fichiers .msg (Outlook)</h1></header>
+<main>
+  <div id="drop">
+    <p><strong>Glissez-déposez un fichier .msg ici</strong></p>
+    <p>ou</p>
+    <p><button type="button" id="pick">Choisir un fichier…</button></p>
+    <p class="hint">Le fichier est lu localement dans votre navigateur, rien n'est envoyé nulle part.</p>
+    <input type="file" id="file" accept=".msg,application/vnd.ms-outlook">
+  </div>
+  <div id="error"></div>
+  <div id="msg"></div>
+</main>
+
+<script>
+'use strict';
+
+/* ============================ CFB (compound file) ============================ */
+
+const CFB_SIG = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const ENDOFCHAIN = 0xFFFFFFFE;
+const FREESECT = 0xFFFFFFFF;
+const NOSTREAM = 0xFFFFFFFF;
+
+function parseCFB(buf) {
+  const dv = new DataView(buf);
+  for (let i = 0; i < 8; i++) {
+    if (dv.getUint8(i) !== CFB_SIG[i]) throw new Error("Signature CFB invalide : ce n'est pas un fichier .msg (OLE).");
+  }
+  const sectorShift = dv.getUint16(0x1E, true);
+  const miniShift = dv.getUint16(0x20, true);
+  const sectorSize = 1 << sectorShift;
+  const miniSize = 1 << miniShift;
+  const numFat = dv.getUint32(0x2C, true);
+  const firstDir = dv.getUint32(0x30, true);
+  const miniCutoff = dv.getUint32(0x38, true);
+  const firstMiniFat = dv.getUint32(0x3C, true);
+  const numMiniFat = dv.getUint32(0x40, true);
+  const firstDifat = dv.getUint32(0x44, true);
+  const numDifat = dv.getUint32(0x48, true);
+
+  const sectorOff = s => 512 + s * sectorSize;
+
+  // DIFAT : 109 entrées dans l'en-tête + chaîne de secteurs DIFAT
+  const difat = [];
+  for (let i = 0; i < 109; i++) difat.push(dv.getUint32(0x4C + i * 4, true));
+  const perDifat = sectorSize / 4 - 1;
+  let ds = firstDifat, dc = numDifat;
+  while (ds !== ENDOFCHAIN && ds !== FREESECT && dc > 0 && ds < numFat + 1000) {
+    const off = sectorOff(ds);
+    for (let i = 0; i < perDifat; i++) difat.push(dv.getUint32(off + i * 4, true));
+    ds = dv.getUint32(off + perDifat * 4, true);
+    dc--;
+  }
+
+  // FAT
+  const fat = [];
+  for (const s of difat) {
+    if (s >= 0xFFFFFFFA) continue;
+    const off = sectorOff(s);
+    for (let i = 0; i < sectorSize / 4; i++) fat.push(dv.getUint32(off + i * 4, true));
+  }
+
+  function chainOf(start, fatArr) {
+    const out = [];
+    let s = start, guard = 0;
+    while (s !== ENDOFCHAIN && s < 0xFFFFFFFA && s < fatArr.length && guard++ <= fatArr.length) {
+      out.push(s);
+      s = fatArr[s];
+    }
+    return out;
+  }
+
+  function readChain(start, size, fatArr, secSize) {
+    const parts = chainOf(start, fatArr);
+    const total = Math.min(size, parts.length * secSize);
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const s of parts) {
+      const off = sectorOff(s);
+      const n = Math.min(secSize, total - pos);
+      if (n <= 0) break;
+      out.set(new Uint8Array(buf, off, Math.min(n, buf.byteLength - off)), pos);
+      pos += n;
+    }
+    return out;
+  }
+
+  // Directory
+  const dirRaw = readChain(firstDir, fat.length * sectorSize, fat, sectorSize);
+  const entries = [];
+  for (let off = 0; off + 128 <= dirRaw.length; off += 128) {
+    const type = dirRaw[off + 66];
+    if (type === 0) continue;
+    const nameLen = new DataView(dirRaw.buffer, dirRaw.byteOffset + off + 64, 2).getUint16(0, true);
+    let name = '';
+    if (nameLen >= 2) {
+      const bytes = dirRaw.subarray(off, off + Math.min(nameLen - 2, 62));
+      name = new TextDecoder('utf-16le').decode(bytes);
+    }
+    entries.push({
+      name, type,
+      left: new DataView(dirRaw.buffer, dirRaw.byteOffset + off + 68, 4).getUint32(0, true),
+      right: new DataView(dirRaw.buffer, dirRaw.byteOffset + off + 72, 4).getUint32(0, true),
+      child: new DataView(dirRaw.buffer, dirRaw.byteOffset + off + 76, 4).getUint32(0, true),
+      start: new DataView(dirRaw.buffer, dirRaw.byteOffset + off + 116, 4).getUint32(0, true),
+      size: new DataView(dirRaw.buffer, dirRaw.byteOffset + off + 120, 8).getUint32(0, true),
+    });
+  }
+  if (!entries.length || entries[0].type !== 5) throw new Error('Directory CFB illisible.');
+  const rootEntry = entries[0];
+
+  // Mini stream (conteneur du root) + MiniFAT
+  const miniStream = readChain(rootEntry.start, rootEntry.size, fat, sectorSize);
+  let minifat = [];
+  if (firstMiniFat !== ENDOFCHAIN && firstMiniFat !== FREESECT && numMiniFat > 0) {
+    const mf = readChain(firstMiniFat, numMiniFat * sectorSize, fat, sectorSize);
+    for (let i = 0; i + 4 <= mf.length; i += 4) minifat.push(new DataView(mf.buffer, mf.byteOffset + i, 4).getUint32(0, true));
+  }
+
+  function readStream(entry) {
+    if (entry.size < miniCutoff && entry.type === 2 && minifat.length) {
+      const parts = chainOf(entry.start, minifat);
+      const out = new Uint8Array(Math.min(entry.size, parts.length * miniSize));
+      let pos = 0;
+      for (const ms of parts) {
+        const n = Math.min(miniSize, out.length - pos);
+        if (n <= 0) break;
+        const off = ms * miniSize;
+        out.set(miniStream.subarray(off, Math.min(off + n, miniStream.length)), pos);
+        pos += n;
+      }
+      return out;
+    }
+    return readChain(entry.start, entry.size, fat, sectorSize);
+  }
+
+  // Construction de l'arbre via les liens child/left/right
+  function childrenOf(idx) {
+    const e = entries[idx];
+    if (!e || e.child === NOSTREAM) return [];
+    const out = [];
+    const stack = [e.child];
+    const seen = new Set();
+    while (stack.length) {
+      const i = stack.pop();
+      if (i === NOSTREAM || i >= entries.length || seen.has(i)) continue;
+      seen.add(i);
+      out.push(i);
+      if (entries[i].left !== NOSTREAM) stack.push(entries[i].left);
+      if (entries[i].right !== NOSTREAM) stack.push(entries[i].right);
+    }
+    return out;
+  }
+
+  function buildTree(idx) {
+    const e = entries[idx];
+    const node = { name: e.name, type: e.type, children: [] };
+    if (e.type === 2) node.data = readStream(e);
+    for (const ci of childrenOf(idx)) node.children.push(buildTree(ci));
+    return node;
+  }
+
+  return { root: buildTree(0) };
+}
+
+/* ============================ MS-OXMSG (.msg) ============================ */
+
+function decodeStr8(bytes) {
+  try { return new TextDecoder('windows-1252').decode(bytes); }
+  catch (e) { return new TextDecoder('latin1').decode(bytes); }
+}
+function stripNull(s) { return s.replace(/\0+$/, ''); }
+function filetimeToDate(lo, hi) {
+  const ft = lo + hi * 0x100000000;
+  if (!ft) return null;
+  return new Date((ft - 116444736000000000) / 10000);
+}
+
+function decodeProp(type, bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  switch (type) {
+    case 0x001E: return stripNull(decodeStr8(bytes));
+    case 0x001F: return stripNull(new TextDecoder('utf-16le').decode(bytes));
+    case 0x0003: return bytes.length >= 4 ? dv.getInt32(0, true) : null;
+    case 0x000B: return bytes.length >= 2 ? dv.getUint16(0, true) !== 0 : null;
+    case 0x0040: return bytes.length >= 8 ? filetimeToDate(dv.getUint32(0, true), dv.getUint32(4, true)) : null;
+    default: return bytes; // 0x0102 binaire, etc.
+  }
+}
+
+function parseSubstg(storageNode) {
+  // renvoie { props: Map(tag -> {type, value}), raw: Map(tag+type -> bytes) }
+  const props = new Map();
+  const re = /^__substg1\.0_([0-9A-Fa-f]{4})([0-9A-Fa-f]{4})$/;
+  for (const c of storageNode.children) {
+    const m = re.exec(c.name);
+    if (!m || !c.data) continue;
+    const tag = parseInt(m[1], 16), type = parseInt(m[2], 16);
+    const existing = props.get(tag);
+    // préférer la variante Unicode (0x001F) à la variante ANSI (0x001E)
+    if (existing && !(type === 0x001F && existing.type === 0x001E)) {
+      if (existing.type === 0x001F && type === 0x001E) continue;
+    }
+    props.set(tag, { type, value: decodeProp(type, c.data), raw: c.data });
+  }
+  return props;
+}
+
+function parseNameId(nameidStorage) {
+  const byName = {};
+  for (const c of nameidStorage.children) byName[c.name] = c.data || new Uint8Array(0);
+  const entry = byName['__substg1.0_00030102'];
+  const guids = byName['__substg1.0_00020102'];
+  const strings = byName['__substg1.0_00040102'];
+  const map = new Map(); // propId (>=0x8000) -> {guid, kind, name}
+  if (!entry) return map;
+  const dv = new DataView(entry.buffer, entry.byteOffset, entry.byteLength);
+  const guidName = g => {
+    if (!g) return null;
+    const h = Array.from(g, b => b.toString(16).padStart(2, '0')).join('');
+    return '{' + [h.slice(6, 8) + h.slice(4, 6) + h.slice(2, 4) + h.slice(0, 2), h.slice(10, 12) + h.slice(8, 10), h.slice(14, 16) + h.slice(12, 14), h.slice(16, 20), h.slice(20)].join('-') + '}';
+  };
+  for (let off = 0; off + 8 <= entry.length; off += 8) {
+    const idOrOffset = dv.getUint32(off, true);
+    const word = dv.getUint16(off + 4, true);
+    const pid = dv.getUint16(off + 6, true);
+    const guidIndex = word >> 1;
+    const kind = word & 1; // 0 = LID numérique, 1 = nom chaîne
+    const guid = guids && guidIndex * 16 + 16 <= guids.length ? guidName(guids.subarray(guidIndex * 16, guidIndex * 16 + 16)) : null;
+    let name = null;
+    if (kind === 1 && strings && idOrOffset + 4 <= strings.length) {
+      const sdv = new DataView(strings.buffer, strings.byteOffset, strings.byteLength);
+      const len = sdv.getUint32(idOrOffset, true);
+      if (idOrOffset + 4 + len <= strings.length) name = new TextDecoder('utf-16le').decode(strings.subarray(idOrOffset + 4, idOrOffset + 4 + len));
+    }
+    map.set(0x8000 + pid, { guid, kind, name, lid: kind === 0 ? idOrOffset : null });
+  }
+  return map;
+}
+
+function parseMsg(buf) {
+  const cfb = parseCFB(buf);
+  const root = cfb.root;
+
+  const props = parseSubstg(root);
+  const get = tag => props.get(tag) ? props.get(tag).value : null;
+  const getRaw = tag => props.get(tag) ? props.get(tag).raw : null;
+
+  let nameMap = new Map();
+  const nameid = root.children.find(c => c.name === '__nameid_version1.0' && c.type === 1);
+  if (nameid) nameMap = parseNameId(nameid);
+
+  // propriétés nommées (tags >= 0x8000)
+  const named = [];
+  for (const [tag, p] of props) {
+    if (tag < 0x8000) continue;
+    const meta = nameMap.get(tag) || {};
+    named.push({
+      id: '0x' + tag.toString(16).toUpperCase(),
+      name: meta.name || (meta.lid != null ? 'LID ' + meta.lid : null),
+      guid: meta.guid || null,
+      value: typeof p.value === 'string' ? p.value : (p.raw ? p.raw.length + ' octets' : null),
+    });
+  }
+
+  // destinataires
+  const recipTypeName = { 1: 'To', 2: 'Cc', 3: 'Bcc' };
+  const recipients = [];
+  for (const c of root.children) {
+    if (c.type !== 1 || !/^__recip_version1\.0_#/.test(c.name)) continue;
+    const rp = parseSubstg(c);
+    const v = t => rp.get(t) ? rp.get(t).value : null;
+    recipients.push({
+      name: v(0x3001), email: v(0x3003), addrType: v(0x3002),
+      type: recipTypeName[v(0x0C15)] || v(0x0C15),
+    });
+  }
+
+  // pièces jointes
+  const attachments = [];
+  for (const c of root.children) {
+    if (c.type !== 1 || !/^__attach_version1\.0_#/.test(c.name)) continue;
+    const ap = parseSubstg(c);
+    const v = t => ap.get(t) ? ap.get(t).value : null;
+    const data = v(0x3701);
+    const method = v(0x3705);
+    attachments.push({
+      filename: v(0x3707) || v(0x3704) || v(0x3001) || 'pièce-jointe',
+      mime: v(0x370E) || 'application/octet-stream',
+      method: method,
+      data: data instanceof Uint8Array ? data : null,
+      embedded: method === 5 && data instanceof Uint8Array ? parseMsg(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) : null,
+    });
+  }
+
+  let htmlBody = null;
+  const htmlRaw = getRaw(0x1013);
+  if (htmlRaw && htmlRaw.length) htmlBody = new TextDecoder('utf-8').decode(htmlRaw);
+
+  return {
+    messageClass: get(0x001A),
+    subject: get(0x0037) || '(sans objet)',
+    senderName: get(0x0042),
+    senderEmail: get(0x0065),
+    senderAddrType: get(0x0066),
+    displayTo: get(0x0E04),
+    displayCc: get(0x0E03),
+    displayBcc: get(0x0E02),
+    sentDate: get(0x0039),
+    receivedDate: get(0x0E06),
+    importance: get(0x0017),
+    hasAttach: get(0x0E1B),
+    body: get(0x1000),
+    htmlBody,
+    recipients,
+    attachments,
+    named,
+  };
+}
+
+/* ============================ Rendu HTML ============================ */
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function fmtDate(d) {
+  return d instanceof Date && !isNaN(d) ? d.toLocaleString('fr-FR') : null;
+}
+
+function fmtSender(m) {
+  if (m.senderName && m.senderEmail) return m.senderName + ' <' + m.senderEmail + '>';
+  return m.senderName || m.senderEmail || '(inconnu)';
+}
+
+function importanceLabel(v) {
+  return v === 0 ? 'Basse' : v === 2 ? 'Haute' : v === 1 ? 'Normale' : null;
+}
+
+function renderMessage(m, container, depth) {
+  depth = depth || 0;
+  const card = el('div', 'card');
+
+  card.appendChild(el('h2', 'subject', m.subject));
+
+  const tbl = el('table', 'fields');
+  const rows = [
+    ['De', fmtSender(m)],
+    ['À', m.displayTo || m.recipients.filter(r => r.type === 'To').map(r => (r.name ? r.name + ' ' : '') + '<' + (r.email || '') + '>').join(', ')],
+    ['Cc', m.displayCc || m.recipients.filter(r => r.type === 'Cc').map(r => (r.name ? r.name + ' ' : '') + '<' + (r.email || '') + '>').join(', ')],
+    ['Envoyé', fmtDate(m.sentDate)],
+    ['Reçu', fmtDate(m.receivedDate)],
+    ['Importance', importanceLabel(m.importance)],
+  ];
+  for (const [k, v] of rows) {
+    if (v == null || v === '') continue;
+    const tr = document.createElement('tr');
+    tr.appendChild(el('th', null, k));
+    tr.appendChild(el('td', null, v));
+    tbl.appendChild(tr);
+  }
+  if (tbl.rows.length) card.appendChild(tbl);
+
+  // Corps : HTML dans une iframe sandboxée (scripts désactivés), sinon texte brut
+  const hasHtml = !!m.htmlBody;
+  const hasText = !!m.body;
+  if (hasHtml || hasText) {
+    const tabs = el('div', 'tabs');
+    let frame = null, pre = null;
+    if (hasHtml && hasText) {
+      const bHtml = el('button', 'active', 'Corps (HTML)');
+      const bText = el('button', null, 'Texte brut');
+      bHtml.onclick = () => { bHtml.classList.add('active'); bText.classList.remove('active'); frame.style.display = ''; pre.style.display = 'none'; };
+      bText.onclick = () => { bText.classList.add('active'); bHtml.classList.remove('active'); frame.style.display = 'none'; pre.style.display = ''; };
+      tabs.appendChild(bHtml); tabs.appendChild(bText);
+      card.appendChild(tabs);
+    }
+    if (hasHtml) {
+      frame = document.createElement('iframe');
+      frame.className = 'body';
+      frame.setAttribute('sandbox', ''); // bloque les scripts du contenu du mail
+      frame.srcdoc = m.htmlBody;
+      card.appendChild(frame);
+    }
+    if (hasText) {
+      pre = el('pre', 'body', m.body);
+      if (hasHtml) pre.style.display = 'none';
+      card.appendChild(pre);
+    }
+  } else {
+    card.appendChild(el('p', null, '(Aucun corps texte ou HTML dans ce message.)'));
+  }
+
+  // Pièces jointes
+  if (m.attachments.length) {
+    card.appendChild(el('h3', null, 'Pièces jointes (' + m.attachments.length + ')'));
+    const ul = el('ul', 'att');
+    for (const a of m.attachments) {
+      const li = document.createElement('li');
+      if (a.data) {
+        const url = URL.createObjectURL(new Blob([a.data], { type: a.mime }));
+        const link = el('a', null, a.filename);
+        link.href = url;
+        link.download = a.filename;
+        li.appendChild(link);
+        li.appendChild(el('span', 'size', (a.data.length / 1024).toFixed(1) + ' Ko — ' + a.mime));
+      } else {
+        li.appendChild(el('span', null, a.filename + ' (données indisponibles)'));
+      }
+      if (a.embedded) {
+        const btn = el('button', null, '📂 message incorporé');
+        btn.type = 'button';
+        const nested = el('div', 'nested');
+        nested.style.display = 'none';
+        btn.onclick = () => {
+          if (!nested.firstChild) renderMessage(a.embedded, nested, depth + 1);
+          nested.style.display = nested.style.display === 'none' ? '' : 'none';
+        };
+        li.appendChild(btn);
+        ul.appendChild(li);
+        card.appendChild(nested);
+        continue;
+      }
+      ul.appendChild(li);
+    }
+    if (ul.children.length) card.appendChild(ul);
+  }
+
+  // Propriétés nommées
+  if (m.named.length) {
+    const det = el('details', 'named');
+    det.appendChild(el('summary', null, 'Propriétés nommées (' + m.named.length + ')'));
+    const t = document.createElement('table');
+    const hr = document.createElement('tr');
+    for (const h of ['ID', 'Nom', 'GUID', 'Valeur']) hr.appendChild(el('th', null, h));
+    t.appendChild(hr);
+    for (const n of m.named) {
+      const tr = document.createElement('tr');
+      tr.appendChild(el('td', null, n.id));
+      tr.appendChild(el('td', null, n.name || '—'));
+      tr.appendChild(el('td', null, n.guid || '—'));
+      tr.appendChild(el('td', null, n.value == null ? '—' : String(n.value)));
+      t.appendChild(tr);
+    }
+    det.appendChild(t);
+    card.appendChild(det);
+  }
+
+  container.appendChild(card);
+}
+
+function showError(msg) {
+  const e = document.getElementById('error');
+  e.textContent = 'Erreur : ' + msg;
+  e.style.display = 'block';
+}
+
+function loadFile(file) {
+  document.getElementById('error').style.display = 'none';
+  const out = document.getElementById('msg');
+  out.innerHTML = '';
+  file.arrayBuffer().then(ab => {
+    try {
+      const m = parseMsg(ab);
+      out.style.display = 'block';
+      renderMessage(m, out, 0);
+    } catch (err) {
+      showError(err.message);
+    }
+  }).catch(err => showError(String(err)));
+}
+
+if (typeof document !== 'undefined') {
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('file');
+  document.getElementById('pick').onclick = () => fileInput.click();
+  drop.onclick = () => fileInput.click();
+  fileInput.onchange = () => { if (fileInput.files[0]) loadFile(fileInput.files[0]); };
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = e => { e.preventDefault(); drop.classList.remove('over'); };
+  drop.ondrop = e => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+  };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { parseCFB, parseMsg };
+}
+</script>
+</body>
+</html>
